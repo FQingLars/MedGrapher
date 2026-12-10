@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/FQingLars/MedGrapher/actions/workflows/ci.yml/badge.svg)](https://github.com/FQingLars/MedGrapher/actions/workflows/ci.yml)
 
+Готовые сборки: [GitHub Releases](https://github.com/FQingLars/MedGrapher/releases).
+
 Desktop-приложение (Tauri + SvelteKit) для подбора кодов МКФ, процедур Физио/ЛФК
 и шкал оценки по клиническим диагнозам. Работает через **OpenAI-совместимый API**
 (по умолчанию — бесплатная модель **Z.ai GLM-4.7-Flash**; также можно выбрать

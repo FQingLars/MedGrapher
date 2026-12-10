@@ -702,7 +702,7 @@ fn retrieve(store: &RagStore, query: &str, top: usize) -> Vec<Card> {
         return Vec::new();
     }
     let fragments: Vec<String> = query
-        .split(|c| c == ';' || c == '\n')
+        .split([';', '\n'])
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .map(String::from)
@@ -1374,11 +1374,7 @@ async fn query_openrouter(
         let chunk = chunk.map_err(|e| format!("Ошибка чтения потока: {e}"))?;
         buf.extend_from_slice(&chunk);
 
-        loop {
-            let delim = match buf.windows(2).position(|w| w == b"\n\n") {
-                Some(p) => p,
-                None => break,
-            };
+        while let Some(delim) = buf.windows(2).position(|w| w == b"\n\n") {
             let line = String::from_utf8_lossy(&buf[..delim]).trim().to_string();
             buf.drain(..delim + 2);
 

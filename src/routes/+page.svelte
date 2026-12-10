@@ -12,7 +12,87 @@
   let storeReady = $state(false);
   let darkMode = $state(false);
 
-  const DEFAULT_MODEL = "baidu/ernie-5.5-flash-preview:free";
+  const PROVIDER_IDS = ["zai", "openrouter", "custom"] as const;
+  type ProviderId = (typeof PROVIDER_IDS)[number];
+
+  interface ModelEntry {
+    id: string;
+    name: string;
+  }
+
+  interface ProviderMeta {
+    label: string;
+    short: string;
+    defaultModels: ModelEntry[];
+    modelPlaceholder: string;
+    keyLabel: string;
+    keyPlaceholder: string;
+    keyInstructions: string[];
+    registryHint: string;
+  }
+
+  const PROVIDERS: Record<ProviderId, ProviderMeta> = {
+    zai: {
+      label: "Z.ai — GLM (бесплатно)",
+      short: "Z.ai",
+      defaultModels: [{ id: "glm-4.7-flash", name: "GLM-4.7-Flash (free)" }],
+      modelPlaceholder: "glm-4.7-flash",
+      keyLabel: "API-ключ Z.ai",
+      keyPlaceholder: "Standard API Key из z.ai",
+      keyInstructions: [
+        "Открой z.ai и зарегистрируйся — карта не нужна",
+        "Создай Standard API Key в разделе API Keys",
+        "Вставь ключ выше; модель glm-4.7-flash бесплатна",
+      ],
+      registryHint: "Бесплатная модель Z.ai: glm-4.7-flash. Можно добавить другую модель по ID.",
+    },
+    openrouter: {
+      label: "OpenRouter",
+      short: "OpenRouter",
+      defaultModels: [
+        { id: "baidu/ernie-5.5-flash-preview:free", name: "ERNIE 5.5 Flash (free)" },
+        { id: "google/gemma-4-31b-it:free", name: "Gemma 4 31B (free)" },
+        { id: "nvidia/nemotron-3-ultra-550b-a55b:free", name: "Nemotron 3 Ultra 550B (free)" },
+        { id: "deepseek/deepseek-chat", name: "DeepSeek Chat" },
+      ],
+      modelPlaceholder: "ID модели, например anthropic/claude-3.5-sonnet",
+      keyLabel: "API-ключ OpenRouter",
+      keyPlaceholder: "sk-or-v1-...",
+      keyInstructions: [
+        "Открой openrouter.ai/keys и войди в аккаунт",
+        "Нажми Create Key и скопируй ключ (начинается с sk-or-)",
+        "Вставь его в поле выше",
+      ],
+      registryHint: "Скопируйте ID модели со страницы openrouter.ai/models и добавьте в реестр.",
+    },
+    custom: {
+      label: "Другой OpenAI-совместимый API",
+      short: "API",
+      defaultModels: [],
+      modelPlaceholder: "ID модели, например llama-3.1-8b-instant",
+      keyLabel: "API-ключ",
+      keyPlaceholder: "Ключ вашего провайдера",
+      keyInstructions: [
+        "Укажите Base URL вида https://api.example.com/v1",
+        "Добавьте ID модели и API-ключ",
+        "Запрос уйдёт на <Base URL>/chat/completions",
+      ],
+      registryHint: "Добавьте ID модели вручную. Провайдер должен поддерживать OpenAI-совместимый /chat/completions.",
+    },
+  };
+
+  function isProviderId(value: unknown): value is ProviderId {
+    return typeof value === "string" && (PROVIDER_IDS as readonly string[]).includes(value);
+  }
+
+  function sanitizeRegistry(raw: ModelEntry[] | null | undefined, fallback: ModelEntry[]): ModelEntry[] {
+    const list = Array.isArray(raw)
+      ? raw
+          .filter((m) => m && typeof m.id === "string" && m.id.trim() !== "")
+          .map((m) => ({ id: m.id.trim(), name: m.name?.trim() || m.id.trim() }))
+      : [];
+    return list.length > 0 ? list : fallback.map((m) => ({ ...m }));
+  }
 
   function applyTheme(dark: boolean) {
     document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
@@ -44,21 +124,29 @@
       notifyEnabled = savedNotify;
     }
 
-    // Реестр моделей OpenRouter: список добавленных по ID, выбор активной.
-    const savedRegistry = await store.get<ModelEntry[]>("modelRegistry");
-    if (Array.isArray(savedRegistry) && savedRegistry.length > 0) {
-      modelRegistry = savedRegistry
-        .filter((m) => m && typeof m.id === "string" && m.id.trim() !== "")
-        .map((m) => ({ id: m.id.trim(), name: m.name?.trim() || m.id.trim() }));
-    } else {
-      modelRegistry = [{ id: DEFAULT_MODEL, name: "ERNIE 5.5 Flash (free)" }];
+    const savedProvider = await store.get<string>("provider");
+    provider = isProviderId(savedProvider) ? savedProvider : "zai";
+
+    const savedBase = await store.get<string>("customBaseUrl");
+    if (savedBase) customBaseUrl = savedBase;
+
+    // Миграция старого единственного реестра и ключа OpenRouter.
+    const legacyKey = savedKey;
+    if (legacyKey) {
+      const existingOpenRouterKey = await store.get<string>("apiKey:openrouter");
+      if (!existingOpenRouterKey) await store.set("apiKey:openrouter", legacyKey);
     }
-    const savedModel = await store.get<string>("model");
-    if (savedModel && modelRegistry.some((m) => m.id === savedModel)) {
-      selectedModel = savedModel;
-    } else if (!modelRegistry.some((m) => m.id === selectedModel)) {
-      selectedModel = modelRegistry[0].id;
+    const legacyRegistry = await store.get<ModelEntry[]>("modelRegistry");
+    if (Array.isArray(legacyRegistry) && legacyRegistry.length > 0) {
+      const existingOpenRouter = await store.get<ModelEntry[]>("models:openrouter");
+      if (!Array.isArray(existingOpenRouter) || existingOpenRouter.length === 0) {
+        await store.set("models:openrouter", sanitizeRegistry(legacyRegistry, PROVIDERS.openrouter.defaultModels));
+        const legacyModel = await store.get<string>("model");
+        if (legacyModel) await store.set("model:openrouter", legacyModel);
+      }
     }
+
+    await loadProviderState(provider);
 
     await loadTables();
 
@@ -81,13 +169,13 @@
   async function closeSettings() {
     showSettings = false;
     if (storeReady) {
-      store.set("apiKey", apiKey);
       store.set("darkMode", darkMode);
       store.set("autoClearEnabled", autoClearEnabled);
       store.set("retentionDays", retentionDays);
       store.set("notifyEnabled", notifyEnabled);
-      store.set("model", selectedModel);
-      store.set("modelRegistry", modelRegistry);
+      await saveProviderState(provider);
+      await store.set("provider", provider);
+      await store.set("customBaseUrl", customBaseUrl);
       await store.save();
       if (autoClearEnabled) {
         invoke("clear_old_history", { retentionDays }).catch(() => {});
@@ -95,11 +183,47 @@
     }
   }
 
-  // ── Реестр моделей OpenRouter ──
+  async function loadProviderState(p: ProviderId) {
+    const fallback = PROVIDERS[p].defaultModels;
+    const saved = store ? await store.get<ModelEntry[]>(`models:${p}`) : undefined;
+    modelRegistry = sanitizeRegistry(saved, fallback);
+    const savedModel = store ? await store.get<string>(`model:${p}`) : undefined;
+    selectedModel = savedModel && modelRegistry.some((m) => m.id === savedModel)
+      ? savedModel
+      : (modelRegistry[0]?.id ?? "");
+    const savedKey = store ? await store.get<string>(`apiKey:${p}`) : undefined;
+    apiKey = savedKey ?? "";
+  }
+
+  async function saveProviderState(p: ProviderId) {
+    if (!storeReady || !store) return;
+    await store.set(`models:${p}`, modelRegistry);
+    await store.set(`model:${p}`, selectedModel);
+    await store.set(`apiKey:${p}`, apiKey);
+  }
+
+  async function switchProvider(next: ProviderId) {
+    if (next === provider) return;
+    await saveProviderState(provider);
+    provider = next;
+    await loadProviderState(next);
+    if (storeReady && store) {
+      await store.set("provider", provider);
+      await store.set("customBaseUrl", customBaseUrl);
+      await store.save();
+    }
+  }
+
+  function handleProviderChange(event: Event) {
+    const value = (event.currentTarget as HTMLSelectElement).value;
+    if (isProviderId(value)) switchProvider(value);
+  }
+
+  // ── Реестр моделей выбранного провайдера ──
   function persistModels() {
     if (!storeReady || !store) return;
-    store.set("modelRegistry", modelRegistry);
-    store.set("model", selectedModel);
+    store.set(`models:${provider}`, modelRegistry);
+    store.set(`model:${provider}`, selectedModel);
     store.save().catch(() => {});
   }
 
@@ -126,7 +250,7 @@
   function removeModel(id: string) {
     modelRegistry = modelRegistry.filter((m) => m.id !== id);
     if (selectedModel === id) {
-      selectedModel = modelRegistry[0]?.id ?? DEFAULT_MODEL;
+      selectedModel = modelRegistry[0]?.id ?? "";
     }
     persistModels();
   }
@@ -142,14 +266,12 @@
   let retentionDays = $state(30);
   let notifyEnabled = $state(false);
 
-  interface ModelEntry {
-    id: string;
-    name: string;
-  }
+  let provider = $state<ProviderId>("zai");
+  let customBaseUrl = $state("");
 
-  let modelRegistry = $state<ModelEntry[]>([]);
+  let modelRegistry = $state<ModelEntry[]>(PROVIDERS.zai.defaultModels);
   let newModelId = $state("");
-  let selectedModel = $state(DEFAULT_MODEL);
+  let selectedModel = $state(PROVIDERS.zai.defaultModels[0].id);
 
   interface HistoryItem {
     id: number;
@@ -165,6 +287,14 @@
   let applicableScales = $state<string[]>([]);
   let rawMarkdown = $state("");
   let visibleScales = $state<string[]>([]);
+
+  // Всплывающая подсказка с оборудованием и противопоказаниями.
+  // Рендерится вне прокручиваемой таблицы, поэтому не обрезается её overflow.
+  let tooltipVisible = $state(false);
+  let tooltipText = $state("");
+  let tooltipX = $state(0);
+  let tooltipY = $state(0);
+  let tooltipBelow = $state(false);
 
   const scales = [
     "ВАШ", "Мак-Гилла", "Рэнкин", "Ашфорта", "индекс Бартела",
@@ -309,6 +439,60 @@
     return res;
   }
 
+  function extractApplicableScales(text: string): string[] {
+    const cleaned = text
+      .replace(/&&&/g, " ")
+      .replace(/ШАГ\s*\d+/gi, " ")
+      .replace(/Список\s+применимых\s+шкал/gi, " ")
+      .replace(/Применимые\s+шкалы/gi, " ")
+      .replace(/^\s*шкалы\s*[:：]?/gim, " ")
+      .replace(/^\s*[-*•–—]\s+/gm, "")
+      .replace(/\*\*/g, "")
+      .replace(/`/g, "");
+    const tokens = cleaned
+      .split(/[,;\n]+/)
+      .map((s) => s.replace(/^\s*\d+[.)]\s*/, "").trim())
+      .filter(Boolean);
+    const out: string[] = [];
+    for (const token of tokens) {
+      const n = normName(token);
+      if (!n) continue;
+      const known = scales.find((s) => {
+        const sn = normName(s);
+        return sn === n || n.includes(sn) || sn.includes(n);
+      });
+      if (known && !out.includes(known)) out.push(known);
+    }
+    if (out.length > 0) return out;
+    const junk = /^(шаг|список|применим|шкал|таблиц|markdown|ответ|итог)/i;
+    for (const token of tokens) {
+      if (!junk.test(token) && !out.includes(token)) out.push(token);
+    }
+    return out.slice(0, 20);
+  }
+
+  function findFirstTable(text: string): number {
+    const match = /(^|\n)([ \t]*\|[^\n]*\r?\n[ \t]*\|?[\s:|-]+\|?[ \t]*(?=\r?\n|$))/.exec(text);
+    return match ? match.index + match[1].length : -1;
+  }
+
+  function scalesFromTableHeaders(markdown: string): string[] {
+    const lines = markdown.split(/\r?\n/);
+    const out: string[] = [];
+    for (let i = 0; i < lines.length - 1; i++) {
+      const header = lines[i].trim();
+      const separator = lines[i + 1].trim();
+      if (!header.startsWith("|") || !separator.includes("-") || !/^\|?[\s:|-]+\|?$/.test(separator)) continue;
+      for (const cell of header.replace(/\*\*/g, "").split("|")) {
+        const n = normName(cell);
+        if (!n) continue;
+        const known = scales.find((s) => normName(s) === n);
+        if (known && !out.includes(known)) out.push(known);
+      }
+    }
+    return out;
+  }
+
   function parseResult(response: string) {
     const sepIdx = response.lastIndexOf("&&&");
     const structured = sepIdx !== -1
@@ -316,21 +500,39 @@
       : response;
 
     const delimiter = "<tables_start>";
-    const idx = structured.indexOf(delimiter);
-    if (idx !== -1) {
-      const scalesPart = structured.substring(0, idx).trim();
-      rawMarkdown = structured.substring(idx + delimiter.length).trim();
-      applicableScales = scalesPart.split(",").map((s) => s.trim()).filter(Boolean);
-      visibleScales = [...applicableScales];
+    const delimIdx = structured.indexOf(delimiter);
+    let prefix = "";
+    if (delimIdx !== -1) {
+      prefix = structured.substring(0, delimIdx).trim();
+      rawMarkdown = structured.substring(delimIdx + delimiter.length).trim();
     } else {
-      rawMarkdown = structured;
-      applicableScales = [];
-      visibleScales = [];
+      const tableIdx = findFirstTable(structured);
+      if (tableIdx !== -1) {
+        prefix = structured.substring(0, tableIdx).trim();
+        rawMarkdown = structured.substring(tableIdx).trim();
+      } else {
+        prefix = structured;
+        rawMarkdown = structured;
+      }
     }
+
+    applicableScales = extractApplicableScales(prefix);
+    if (applicableScales.length === 0 && rawMarkdown) {
+      applicableScales = scalesFromTableHeaders(rawMarkdown);
+    }
+    visibleScales = [...applicableScales];
   }
 
   async function send() {
     if (!diagnoses.trim()) return;
+    if (provider === "custom" && !customBaseUrl.trim()) {
+      error = "Укажите Base URL OpenAI-совместимого API";
+      return;
+    }
+    if (!selectedModel.trim()) {
+      error = "Добавьте и выберите модель";
+      return;
+    }
     loading = true;
     error = "";
     rawMarkdown = "";
@@ -342,6 +544,8 @@
         scales,
         apiKey: apiKey.trim(),
         model: selectedModel,
+        provider,
+        baseUrl: provider === "custom" ? customBaseUrl.trim() : "",
       });
       parseResult(result as string);
       if (notifyEnabled) {
@@ -522,6 +726,25 @@
     }
   }
 
+  function showContraTooltip(event: MouseEvent, cell: HTMLElement) {
+    const text = cell.dataset.contra?.trim();
+    if (!text) return;
+    tooltipText = text;
+    tooltipVisible = true;
+    moveContraTooltip(event);
+  }
+
+  function moveContraTooltip(event: MouseEvent) {
+    tooltipBelow = event.clientY < 140;
+    const half = Math.min(210, window.innerWidth / 2 - 12);
+    tooltipX = Math.min(Math.max(event.clientX, half), window.innerWidth - half);
+    tooltipY = tooltipBelow ? event.clientY + 16 : event.clientY - 12;
+  }
+
+  function hideContraTooltip() {
+    tooltipVisible = false;
+  }
+
   function setupContraTooltips() {
     const el = resultContainer;
     if (!el) return;
@@ -629,6 +852,14 @@
         }
       }
     }
+
+    for (const cell of el.querySelectorAll<HTMLElement>(".with-contra")) {
+      if (cell.dataset.tooltipBound === "1") continue;
+      cell.dataset.tooltipBound = "1";
+      cell.addEventListener("mouseenter", (event) => showContraTooltip(event, cell));
+      cell.addEventListener("mousemove", moveContraTooltip);
+      cell.addEventListener("mouseleave", hideContraTooltip);
+    }
   }
 
   $effect(() => {
@@ -646,7 +877,7 @@
 <svelte:head>
   <title>MedGrapher</title>
   <style media="print">
-    header, aside, .pdf-btn, .history-panel, .reference-panel, .settings-modal, .settings-overlay { display:none !important; }
+    header, aside, .pdf-btn, .history-panel, .reference-panel, .settings-modal, .settings-overlay, .contra-tooltip { display:none !important; }
     .shell { padding:0 !important; max-width:100% !important; }
     .layout { display:block !important; }
     main { overflow:visible !important; }
@@ -655,14 +886,13 @@
     th { background:#d4d4d8 !important; color:#000 !important; border-color:#666 !important; }
     td { border-color:#999 !important; color:#000 !important; }
     .with-contra { text-decoration:none !important; }
-    .with-contra::after { display:none !important; }
   </style>
 </svelte:head>
 
 <div class="shell">
   <header>
     <h1>MedGrapher</h1>
-    <span class="subtitle">МКФ · Физио · ЛФК через OpenRouter</span>
+    <span class="subtitle">МКФ · Физио · ЛФК</span>
     <div class="header-actions">
       <button class="gear-btn" onclick={openReference} title="Справочник">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
@@ -755,7 +985,29 @@
         </button>
       </div>
 
-      <label for="model-select">🤖 Модель (OpenRouter)</label>
+      <label for="provider-select">🔌 Провайдер</label>
+      <select
+        id="provider-select"
+        class="model-select"
+        value={provider}
+        onchange={handleProviderChange}
+      >
+        {#each PROVIDER_IDS as p (p)}
+          <option value={p}>{PROVIDERS[p].label}</option>
+        {/each}
+      </select>
+
+      {#if provider === "custom"}
+        <label for="base-url">Base URL</label>
+        <input
+          id="base-url"
+          type="text"
+          bind:value={customBaseUrl}
+          placeholder="https://api.example.com/v1"
+        />
+      {/if}
+
+      <label for="model-select">🤖 Модель ({PROVIDERS[provider].short})</label>
       {#if modelRegistry.length > 0}
         <select id="model-select" class="model-select" bind:value={selectedModel} onchange={persistModels}>
           {#each modelRegistry as m (m.id)}
@@ -771,7 +1023,7 @@
           id="new-model"
           type="text"
           bind:value={newModelId}
-          placeholder="ID модели, например anthropic/claude-3.5-sonnet"
+          placeholder={PROVIDERS[provider].modelPlaceholder}
           onkeydown={(e) => {
             if (e.key === "Enter") {
               e.preventDefault();
@@ -795,24 +1047,21 @@
           {/each}
         </ul>
       {/if}
-      <div class="registry-hint">
-        Скопируйте ID модели со страницы <code>openrouter.ai/models</code> и добавьте в реестр.
-        Можно добавить несколько и переключаться между ними.
-      </div>
+      <div class="registry-hint">{PROVIDERS[provider].registryHint}</div>
 
-      <label for="k">API-ключ OpenRouter</label>
+      <label for="k">{PROVIDERS[provider].keyLabel}</label>
       <input
         id="k"
         type="password"
         bind:value={apiKey}
-        placeholder="sk-or-v1-..."
+        placeholder={PROVIDERS[provider].keyPlaceholder}
       />
       <div class="instructions">
         <strong>Как получить ключ:</strong>
         <ol>
-          <li>Открой <code>openrouter.ai/keys</code> и войди в аккаунт</li>
-          <li>Нажми <strong>Create Key</strong> и скопируй ключ (начинается с <code>sk-or-</code>)</li>
-          <li>Вставь его в поле выше</li>
+          {#each PROVIDERS[provider].keyInstructions as step, i (i)}
+            <li>{step}</li>
+          {/each}
         </ol>
       </div>
     </div>
@@ -1019,6 +1268,15 @@
     </main>
   </div>
 </div>
+
+{#if tooltipVisible}
+  <div
+    class="contra-tooltip"
+    class:below={tooltipBelow}
+    role="tooltip"
+    style="left:{tooltipX}px; top:{tooltipY}px;"
+  >{tooltipText}</div>
+{/if}
 
 <style>
   :global(:root) {
@@ -1425,13 +1683,6 @@
     line-height:1.5;
     color:var(--text2);
   }
-  .registry-hint code {
-    background:color-mix(in srgb,var(--text2) 12%,transparent);
-    padding:1px 5px;
-    border-radius:4px;
-    font-size:0.72rem;
-  }
-
   .instructions {
     font-size:0.8rem; line-height:1.6;
     color:var(--text2); background:var(--bg);
@@ -1439,11 +1690,6 @@
   }
   .instructions ol { margin:6px 0 0; padding-left:20px; }
   .instructions li { margin-bottom:4px; }
-  .instructions code {
-    background:color-mix(in srgb,var(--text2) 12%,transparent);
-    padding:1px 5px; border-radius:4px;
-    font-size:0.78rem;
-  }
 
   aside { scrollbar-width:thin; }
 
@@ -1789,35 +2035,32 @@
     text-decoration-style:dotted;
     text-decoration-color:var(--accent);
     text-underline-offset:3px;
-    position:relative;
   }
 
-  .tables :global(.with-contra:hover::after) {
-    content:attr(data-contra);
-    position:absolute;
-    bottom:100%;
-    left:0;
-    margin-bottom:4px;
+  .contra-tooltip {
+    position:fixed;
+    z-index:1000;
+    transform:translate(-50%,-100%);
+    min-width:220px;
+    max-width:420px;
+    padding:8px 12px;
     background:var(--surface);
     border:1.5px solid var(--accent);
     border-radius:6px;
-    padding:8px 12px;
     font-size:0.75rem;
     line-height:1.5;
     color:var(--text);
     white-space:pre-line;
-    min-width:220px;
-    max-width:420px;
-    z-index:100;
     box-shadow:0 4px 16px rgba(0,0,0,.2);
     pointer-events:none;
     text-align:left;
-    text-transform:none;
-    letter-spacing:normal;
-    font-weight:400;
   }
 
-  :global([data-theme="dark"] .with-contra:hover::after) {
+  .contra-tooltip.below {
+    transform:translate(-50%,0);
+  }
+
+  :global([data-theme="dark"]) .contra-tooltip {
     box-shadow:0 4px 16px rgba(0,0,0,.5);
   }
 

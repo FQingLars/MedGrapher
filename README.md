@@ -1,9 +1,12 @@
 # MedGrapher
 
+[![CI](https://github.com/FQingLars/MedGrapher/actions/workflows/ci.yml/badge.svg)](https://github.com/FQingLars/MedGrapher/actions/workflows/ci.yml)
+
 Desktop-приложение (Tauri + SvelteKit) для подбора кодов МКФ, процедур Физио/ЛФК
-и шкал оценки по клиническим диагнозам. Работает через **OpenRouter**
-(OpenAI-совместимый API) и использует **RAG** — ретрив релевантных карточек из
-встроенной медицинской ВБД (собрана из проекта
+и шкал оценки по клиническим диагнозам. Работает через **OpenAI-совместимый API**
+(по умолчанию — бесплатная модель **Z.ai GLM-4.7-Flash**; также можно выбрать
+OpenRouter или любого другого провайдера) и использует **RAG** — ретрив
+релевантных карточек из встроенной медицинской ВБД (собрана из проекта
 [MedGrapher2](https://github.com/FQingLars/MedGrapher2)).
 
 ## Как это работает
@@ -21,8 +24,9 @@ Desktop-приложение (Tauri + SvelteKit) для подбора кодо�
      (allow-list из БД и справочников). Модель не может выдумывать процедуры
      (например, «электросон»); неизвестные процедуры автоматически вырезаются
      из таблиц ответа.
-   - Отправляет запрос в OpenRouter `POST /api/v1/chat/completions` (Bearer-ключ,
-     SSE-стриминг), парсит `choices[].delta.content`.
+   - Отправляет запрос выбранному провайдеру (`POST <base>/chat/completions`,
+     Bearer-ключ, SSE-стриминг), парсит `choices[].delta.content`.
+     По умолчанию: Z.ai, `https://api.z.ai/api/paas/v4`, модель `glm-4.7-flash`.
 3. Ответ парсится на фронтенде (`parseResult`) и рендерится как Markdown-таблицы.
 
 ## Справочник
@@ -46,10 +50,14 @@ python3 tools/import_reference.py   # нужен pdftotext (poppler-utils)
 
 ## Настройки
 
-- **API-ключ OpenRouter**: [openrouter.ai/keys](https://openrouter.ai/keys) → `sk-or-...`
-- **Модель**: реестр моделей — добавляйте ID с
-  [openrouter.ai/models](https://openrouter.ai/models) (например,
-  `anthropic/claude-3.5-sonnet`) и выбирайте активную. Список хранится в настройках.
+- **Провайдер**: Z.ai (по умолчанию), OpenRouter или «Другой OpenAI-совместимый API».
+  Для последнего укажите Base URL вида `https://api.example.com/v1`.
+- **Z.ai**: ключ создаётся на [z.ai](https://z.ai) в разделе API Keys (карта не нужна).
+  Бесплатная модель — `glm-4.7-flash`.
+- **OpenRouter**: ключ [openrouter.ai/keys](https://openrouter.ai/keys) → `sk-or-...`,
+  модели — [openrouter.ai/models](https://openrouter.ai/models).
+- **Модель**: у каждого провайдера свой реестр. Добавляйте ID модели вручную и
+  выбирайте активную; список хранится в настройках приложения.
 
 ## Разработка
 

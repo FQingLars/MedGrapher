@@ -1,34 +1,35 @@
-name: "Build Windows (MSVC)"
+name: "Build Windows (manual fallback)"
 
+# Основной CI — .github/workflows/ci.yml (frontend + Rust tests + Linux/Windows bundles).
+# Этот workflow оставлен только для ручного запуска Windows-сборки.
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   windows:
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: 20
+          cache: npm
 
       - name: Install frontend dependencies
-        run: npm install
+        run: npm ci
 
       - name: Setup Rust (MSVC target is default on windows-latest)
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build Tauri app (MSVC + NSIS installer)
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:

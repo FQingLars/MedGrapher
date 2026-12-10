@@ -1,6 +1,6 @@
+use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use rusqlite::Connection;
 use tauri::Manager;
 
 struct DbState(Mutex<Connection>);
@@ -12,16 +12,109 @@ const LFK_CSV: &str = include_str!("../tables/ЛФК.csv");
 /// противопоказания Физио/ЛФК. Используется для RAG-ретрива прямо в приложении.
 const RAG_DB: &[u8] = include_bytes!("../tables/medgrapher_rag.db");
 
-// ─────────────────────────── OpenRouter (OpenAI-compatible) ───────────────────────────
+// ─────────────────────────── LLM-провайдеры (OpenAI-compatible) ───────────────────────────
+const DEFAULT_PROVIDER: &str = "zai";
+
+const ZAI_BASE: &str = "https://api.z.ai/api/paas/v4";
+const ZAI_DEFAULT_MODEL: &str = "glm-4.7-flash";
+const ZAI_MODELS: &[(&str, &str)] = &[("glm-4.7-flash", "GLM-4.7-Flash (free)")];
+
 const OPENROUTER_BASE: &str = "https://openrouter.ai/api/v1";
-const DEFAULT_MODEL: &str = "baidu/ernie-5.5-flash-preview:free";
+const OPENROUTER_DEFAULT_MODEL: &str = "baidu/ernie-5.5-flash-preview:free";
 // Резервный список (id, отображаемое имя) — если живой запрос к /models недоступен
-const FALLBACK_MODELS: &[(&str, &str)] = &[
-    ("baidu/ernie-5.5-flash-preview:free", "ERNIE 5.5 Flash (free)"),
+const OPENROUTER_MODELS: &[(&str, &str)] = &[
+    (
+        "baidu/ernie-5.5-flash-preview:free",
+        "ERNIE 5.5 Flash (free)",
+    ),
     ("google/gemma-4-31b-it:free", "Gemma 4 31B (free)"),
-    ("nvidia/nemotron-3-ultra-550b-a55b:free", "Nemotron 3 Ultra 550B (free)"),
+    (
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "Nemotron 3 Ultra 550B (free)",
+    ),
     ("deepseek/deepseek-chat", "DeepSeek Chat"),
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ProviderKind {
+    Zai,
+    OpenRouter,
+    Custom,
+}
+
+impl ProviderKind {
+    fn from_id(id: Option<&str>) -> Self {
+        let id = id.unwrap_or(DEFAULT_PROVIDER).trim().to_ascii_lowercase();
+        match id.as_str() {
+            "openrouter" | "open-router" | "or" => Self::OpenRouter,
+            "custom" | "other" => Self::Custom,
+            _ => Self::Zai,
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::Zai => "Z.ai",
+            Self::OpenRouter => "OpenRouter",
+            Self::Custom => "OpenAI-совместимый API",
+        }
+    }
+
+    fn default_base(self) -> &'static str {
+        match self {
+            Self::Zai => ZAI_BASE,
+            Self::OpenRouter => OPENROUTER_BASE,
+            Self::Custom => "",
+        }
+    }
+
+    fn default_model(self) -> &'static str {
+        match self {
+            Self::Zai => ZAI_DEFAULT_MODEL,
+            Self::OpenRouter => OPENROUTER_DEFAULT_MODEL,
+            Self::Custom => "",
+        }
+    }
+
+    fn fallback_models(self) -> Vec<ModelInfo> {
+        let items: &[(&str, &str)] = match self {
+            Self::Zai => ZAI_MODELS,
+            Self::OpenRouter => OPENROUTER_MODELS,
+            Self::Custom => &[],
+        };
+        items
+            .iter()
+            .map(|(id, name)| ModelInfo {
+                id: id.to_string(),
+                name: name.to_string(),
+            })
+            .collect()
+    }
+}
+
+/// Приводит Base URL к виду `https://host/v1` без хвостового `/` и
+/// случайно вставленного `/chat/completions`.
+fn resolve_base(provider: ProviderKind, base_url: Option<String>) -> Result<String, String> {
+    let raw = base_url.unwrap_or_default();
+    let raw = raw.trim();
+    let base = if raw.is_empty() {
+        provider.default_base().to_string()
+    } else {
+        raw.to_string()
+    };
+    if base.is_empty() {
+        return Err(
+            "Укажите Base URL OpenAI-совместимого API (например, https://api.example.com/v1)"
+                .into(),
+        );
+    }
+    let base = base.trim_end_matches('/');
+    let base = base.strip_suffix("/chat/completions").unwrap_or(base);
+    if !(base.starts_with("http://") || base.starts_with("https://")) {
+        return Err("Base URL должен начинаться с http:// или https://".into());
+    }
+    Ok(base.to_string())
+}
 
 // ─────────────────────────── RAG: модель данных ───────────────────────────
 struct Diag {
@@ -182,11 +275,15 @@ fn parse_lfk_names(csv: &str) -> Vec<String> {
 
 fn load_contra(conn: &Connection, table: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    let name_col = if table == "physio_contra" { "proc" } else { "item" };
+    let name_col = if table == "physio_contra" {
+        "proc"
+    } else {
+        "item"
+    };
     if let Ok(mut stmt) = conn.prepare(&format!("SELECT {name_col}, contra FROM {table}")) {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        }) {
+        if let Ok(rows) =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
             for row in rows.flatten() {
                 let (n, c) = row;
                 map.insert(n.trim().to_lowercase(), c);
@@ -235,11 +332,8 @@ fn load_rag() -> RagStore {
     // параллельно), общий temp-файл дал бы гонку. После загрузки файл удаляем.
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let uniq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "medgrapher_rag_{}_{}.db",
-        std::process::id(),
-        uniq
-    ));
+    let path =
+        std::env::temp_dir().join(format!("medgrapher_rag_{}_{}.db", std::process::id(), uniq));
     if let Err(e) = std::fs::write(&path, RAG_DB) {
         eprintln!("RAG: не удалось записать ВБД во временный файл: {e}");
         return empty;
@@ -349,9 +443,9 @@ fn load_rag() -> RagStore {
     let icf_names = {
         let mut m = HashMap::new();
         if let Ok(mut stmt) = conn.prepare("SELECT code, name FROM icf_codes") {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            }) {
+            if let Ok(rows) =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            {
                 for row in rows.flatten() {
                     let (c, nm) = row;
                     m.insert(c.to_lowercase(), nm);
@@ -419,9 +513,7 @@ fn load_rag() -> RagStore {
     let mut allowed_physio: HashSet<String> = HashSet::new();
     let mut allowed_physio_display: Vec<String> = Vec::new();
     {
-        let add = |name: &str,
-               set: &mut HashSet<String>,
-               disp: &mut Vec<String>| {
+        let add = |name: &str, set: &mut HashSet<String>, disp: &mut Vec<String>| {
             let n = normalize(name);
             if !n.is_empty() && set.insert(n) {
                 disp.push(name.trim().to_string());
@@ -443,9 +535,7 @@ fn load_rag() -> RagStore {
     let mut allowed_lfk: HashSet<String> = HashSet::new();
     let mut allowed_lfk_display: Vec<String> = Vec::new();
     {
-        let add = |name: &str,
-               set: &mut HashSet<String>,
-               disp: &mut Vec<String>| {
+        let add = |name: &str, set: &mut HashSet<String>, disp: &mut Vec<String>| {
             let n = normalize(name);
             if !n.is_empty() && set.insert(n) {
                 disp.push(name.trim().to_string());
@@ -734,7 +824,9 @@ fn split_md_row(line: &str) -> Vec<String> {
 /// Строка-разделитель markdown-таблицы (`|---|---|`).
 fn is_separator_row(line: &str) -> bool {
     let t = line.trim();
-    t.starts_with('|') && t.chars().all(|c| c == '|' || c == '-' || c == ':' || c == ' ')
+    t.starts_with('|')
+        && t.chars()
+            .all(|c| c == '|' || c == '-' || c == ':' || c == ' ')
 }
 
 /// Оставляет в ячейке только процедуры, входящие в allow-list.
@@ -1108,7 +1200,7 @@ fn get_reference_data(state: tauri::State<'_, RagStore>) -> ReferenceData {
     }
 }
 
-// ─────────────────────────── OpenRouter: запрос ───────────────────────────
+// ─────────────────────────── Запрос к LLM-провайдеру ───────────────────────────
 #[tauri::command]
 async fn query_openrouter(
     state: tauri::State<'_, RagStore>,
@@ -1116,14 +1208,17 @@ async fn query_openrouter(
     scales: Vec<String>,
     api_key: String,
     model: Option<String>,
+    provider: Option<String>,
+    base_url: Option<String>,
 ) -> Result<String, String> {
+    let provider = ProviderKind::from_id(provider.as_deref());
     let token = normalize_api_key(&api_key);
     let diagnoses = diagnoses.trim();
 
     if token.is_empty() {
-        return Err("Не указан API-ключ OpenRouter".into());
+        return Err(format!("Не указан API-ключ {}", provider.display_name()));
     }
-    if !token.starts_with("sk-or-") {
+    if provider == ProviderKind::OpenRouter && !token.starts_with("sk-or-") {
         return Err(
             "Неверный формат ключа OpenRouter: ожидается ключ вида 'sk-or-...' из openrouter.ai/keys \
              (не токен Qwen и без слова 'Bearer')."
@@ -1138,11 +1233,15 @@ async fn query_openrouter(
     }
 
     let scales_str = scales.join(", ");
+    let base = resolve_base(provider, base_url)?;
 
     let model = model
         .map(|m| m.trim().to_string())
         .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        .unwrap_or_else(|| provider.default_model().to_string());
+    if model.is_empty() {
+        return Err("Не указан ID модели для выбранного провайдера".into());
+    }
 
     // RAG: релевантные карточки из ВБД вместо дампа всего справочника МКФ
     let cards = retrieve(&state, diagnoses, 6);
@@ -1156,7 +1255,7 @@ async fn query_openrouter(
     };
 
     let client = reqwest::Client::builder()
-        .user_agent("MedGrapher/1.0 (+https://openrouter.ai)")
+        .user_agent("MedGrapher/1.0")
         .build()
         .map_err(|e| format!("Ошибка HTTP-клиента: {e}"))?;
 
@@ -1190,11 +1289,12 @@ async fn query_openrouter(
 - Если ни одна из разрешённых процедур не подходит к коду МКФ, поставь прочерк (-)
 - Противопоказания от одного диагноза применяются ко всем диагнозам пациента
 
-ШАГ 2. После &&& (или сразу, если рассуждений нет) на отдельной строке выведи только список шкал, которые оказались применимы хотя бы к одному коду МКФ (через запятую, без лишнего текста). Например: ВАШ, Мак-Гилла...
+После &&& (или сразу, если рассуждений нет) выведи РОВНО в таком порядке, без заголовков и нумерации:
+1. Одну строку — только список шкал, применимых хотя бы к одному коду МКФ, через запятую. Например: ВАШ, Мак-Гилла...
+2. Сразу следующую строку — разделитель <tables_start>.
+3. Сразу после разделителя — четыре Markdown-таблицы подряд.
 
-ШАГ 3. Сразу после списка на новой строке напиши разделитель: <tables_start>
-
-ШАГ 4. После разделителя напиши четыре Markdown-таблицы подряд:
+НЕ пиши слова «ШАГ», «Список применимых шкал», «Применимые шкалы», не нумеруй список и не добавляй маркеры. Парсер ожидает чистые строки в указанном формате.
 
 **Таблица 1 — Основная таблица МКФ**
 Столбцы: Клинический диагноз, Код МКФ, Процедуры Физио, Противопоказания Физио, ЛФК, Противопоказания ЛФК.
@@ -1224,27 +1324,44 @@ async fn query_openrouter(
         "stream": true,
     });
 
-    let resp = client
-        .post(format!("{OPENROUTER_BASE}/chat/completions"))
+    let mut request = client
+        .post(format!("{base}/chat/completions"))
         .header("Authorization", format!("Bearer {token}"))
-        .header("Content-Type", "application/json")
-        .header("X-Title", "MedGrapher")
+        .header("Content-Type", "application/json");
+    if provider == ProviderKind::OpenRouter {
+        request = request.header("X-Title", "MedGrapher");
+    }
+    let resp = request
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("Ошибка запроса к OpenRouter: {e}"))?;
+        .map_err(|e| format!("Ошибка запроса к {}: {e}", provider.display_name()))?;
 
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(
-                "OpenRouter отклонил ключ (401). Проверьте, что вставлен корректный ключ из \
-                 openrouter.ai/keys (формат sk-or-...), без слова 'Bearer' и лишних символов."
-                    .into(),
-            );
+            return Err(match provider {
+                ProviderKind::OpenRouter => {
+                    "OpenRouter отклонил ключ (401). Проверьте, что вставлен корректный ключ из \
+                     openrouter.ai/keys (формат sk-or-...), без слова 'Bearer' и лишних символов."
+                        .to_string()
+                }
+                ProviderKind::Zai => {
+                    "Z.ai отклонил ключ (401). Проверьте Standard API Key из z.ai \
+                     (без слова 'Bearer' и лишних символов)."
+                        .to_string()
+                }
+                ProviderKind::Custom => format!(
+                    "{} отклонил ключ (401). Проверьте API-ключ и Base URL.",
+                    provider.display_name()
+                ),
+            });
         }
-        return Err(format!("Ошибка OpenRouter ({status}): {text}"));
+        return Err(format!(
+            "Ошибка {} ({status}): {text}",
+            provider.display_name()
+        ));
     }
 
     // SSE-поток OpenAI-совместимого формата: data: {...}
@@ -1312,49 +1429,66 @@ async fn query_openrouter(
     }
 }
 
-// ─────────────────────────── OpenRouter: список моделей ───────────────────────────
+// ─────────────────────────── Список моделей провайдера ───────────────────────────
 #[derive(serde::Serialize)]
 struct ModelInfo {
     id: String,
     name: String,
 }
 
-fn fallback_models() -> Vec<ModelInfo> {
-    FALLBACK_MODELS
-        .iter()
-        .map(|(id, name)| ModelInfo {
-            id: id.to_string(),
-            name: name.to_string(),
-        })
-        .collect()
+fn fallback_models(provider: ProviderKind) -> Vec<ModelInfo> {
+    provider.fallback_models()
 }
 
 #[tauri::command]
-async fn get_available_models() -> Vec<ModelInfo> {
+async fn get_available_models(
+    provider: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+) -> Vec<ModelInfo> {
+    let provider = ProviderKind::from_id(provider.as_deref());
+
+    // У Z.ai бесплатный набор фиксирован — не тратим запрос на /models.
+    if provider == ProviderKind::Zai {
+        return fallback_models(provider);
+    }
+
+    let base = match resolve_base(provider, base_url) {
+        Ok(b) => b,
+        Err(_) => return fallback_models(provider),
+    };
+
     let client = match reqwest::Client::builder()
-        .user_agent("MedGrapher/1.0 (+https://openrouter.ai)")
+        .user_agent("MedGrapher/1.0")
         .timeout(std::time::Duration::from_secs(15))
         .build()
     {
         Ok(c) => c,
-        Err(_) => return fallback_models(),
+        Err(_) => return fallback_models(provider),
     };
 
-    let resp = match client
-        .get(format!("{OPENROUTER_BASE}/models"))
-        .header("X-Title", "MedGrapher")
-        .send()
-        .await
+    let mut request = client.get(format!("{base}/models"));
+    if provider == ProviderKind::OpenRouter {
+        request = request.header("X-Title", "MedGrapher");
+    }
+    if let Some(key) = api_key
+        .as_deref()
+        .map(normalize_api_key)
+        .filter(|k| !k.is_empty())
     {
+        request = request.header("Authorization", format!("Bearer {key}"));
+    }
+
+    let resp = match request.send().await {
         Ok(r) => r,
-        Err(_) => return fallback_models(),
+        Err(_) => return fallback_models(provider),
     };
     if !resp.status().is_success() {
-        return fallback_models();
+        return fallback_models(provider);
     }
     let json: serde_json::Value = match resp.json().await {
         Ok(j) => j,
-        Err(_) => return fallback_models(),
+        Err(_) => return fallback_models(provider),
     };
 
     let mut models: Vec<ModelInfo> = Vec::new();
@@ -1379,7 +1513,7 @@ async fn get_available_models() -> Vec<ModelInfo> {
     }
 
     if models.is_empty() {
-        fallback_models()
+        fallback_models(provider)
     } else {
         models
     }
@@ -1488,7 +1622,10 @@ mod tests {
     #[test]
     fn tokenize_and_normalize() {
         assert_eq!(normalize("  Коксартроз, 2 ст.! "), "коксартроз 2 ст");
-        assert_eq!(tokenize("Инфаркт головного мозга"), vec!["инфаркт", "головного", "мозга"]);
+        assert_eq!(
+            tokenize("Инфаркт головного мозга"),
+            vec!["инфаркт", "головного", "мозга"]
+        );
         assert_eq!(compact("A01.0"), "a010");
     }
 
@@ -1505,13 +1642,48 @@ mod tests {
     }
 
     #[test]
+    fn provider_defaults_and_bases() {
+        assert_eq!(ProviderKind::from_id(None), ProviderKind::Zai);
+        assert_eq!(
+            ProviderKind::from_id(Some("openrouter")),
+            ProviderKind::OpenRouter
+        );
+        assert_eq!(ProviderKind::from_id(Some("custom")), ProviderKind::Custom);
+        assert_eq!(ProviderKind::Zai.default_model(), "glm-4.7-flash");
+        assert_eq!(
+            resolve_base(ProviderKind::Zai, None).unwrap(),
+            "https://api.z.ai/api/paas/v4"
+        );
+        assert_eq!(
+            resolve_base(
+                ProviderKind::OpenRouter,
+                Some("https://example.com/v1/".into())
+            )
+            .unwrap(),
+            "https://example.com/v1"
+        );
+        assert_eq!(
+            resolve_base(
+                ProviderKind::Custom,
+                Some("https://example.com/v1/chat/completions".into())
+            )
+            .unwrap(),
+            "https://example.com/v1"
+        );
+        assert!(resolve_base(ProviderKind::Custom, None).is_err());
+        assert!(resolve_base(ProviderKind::Zai, Some("ftp://example.com".into())).is_err());
+    }
+
+    #[test]
     fn rag_finds_pneumonia() {
         let store = load_rag();
         assert!(!store.diags.is_empty(), "ВБД не загрузилась");
         let cards = retrieve(&store, "внебольничная пневмония", 5);
         assert!(!cards.is_empty(), "ничего не найдено");
         assert!(
-            cards.iter().any(|c| c.diagnosis.to_lowercase().contains("пневмон")),
+            cards
+                .iter()
+                .any(|c| c.diagnosis.to_lowercase().contains("пневмон")),
             "нет пневмонии в топе: {:?}",
             cards.iter().map(|c| &c.diagnosis).collect::<Vec<_>>()
         );
@@ -1533,7 +1705,11 @@ mod tests {
     fn rag_handles_multiple_fragments() {
         let store = load_rag();
         let cards = retrieve(&store, "коксоартроз; инфаркт головного мозга", 8);
-        assert!(cards.len() >= 2, "ожидалось ≥2 карточки, получено {}", cards.len());
+        assert!(
+            cards.len() >= 2,
+            "ожидалось ≥2 карточки, получено {}",
+            cards.len()
+        );
     }
 
     #[test]
@@ -1548,10 +1724,19 @@ mod tests {
 |---|---|---|---|---|---|\n\
 | Инсульт | b440 | Магнитотерапия общая, Электросон | нет | Дыхательная гимнастика, Аквааэробика | нет |\n";
         let out = filter_markdown_procedures(md, &physio, &lfk);
-        assert!(out.contains("Магнитотерапия общая"), "разрешённая осталась: {out}");
+        assert!(
+            out.contains("Магнитотерапия общая"),
+            "разрешённая осталась: {out}"
+        );
         assert!(!out.contains("Электросон"), "выдуманная удалена: {out}");
-        assert!(out.contains("Дыхательная гимнастика"), "ЛФК осталась: {out}");
-        assert!(!out.contains("Аквааэробика"), "ЛФК выдуманная удалена: {out}");
+        assert!(
+            out.contains("Дыхательная гимнастика"),
+            "ЛФК осталась: {out}"
+        );
+        assert!(
+            !out.contains("Аквааэробика"),
+            "ЛФК выдуманная удалена: {out}"
+        );
         // противопоказания не трогаем
         assert!(out.contains("Противопоказания Физио"));
 
@@ -1566,7 +1751,10 @@ mod tests {
     fn reference_data_loaded() {
         let store = load_rag();
         assert!(!store.procedures.is_empty(), "процедуры не загружены");
-        assert!(!store.contra_full.is_empty(), "противопоказания не загружены");
+        assert!(
+            !store.contra_full.is_empty(),
+            "противопоказания не загружены"
+        );
         assert!(!store.proc_icf.is_empty(), "МКФ-таблицы не загружены");
         assert!(!store.documents.is_empty(), "документы не загружены");
     }
@@ -1586,7 +1774,10 @@ mod tests {
             return;
         }
         let expected = std::fs::read_to_string(&path).unwrap_or_else(|_| {
-            panic!("нет golden-файла {}; запусти UPDATE_GOLDEN=1 cargo test --lib golden_rag_context", path.display())
+            panic!(
+                "нет golden-файла {}; запусти UPDATE_GOLDEN=1 cargo test --lib golden_rag_context",
+                path.display()
+            )
         });
         assert_eq!(expected, ctx);
     }

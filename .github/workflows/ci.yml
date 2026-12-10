@@ -1,20 +1,29 @@
-name: "Build (Windows + Linux)"
+name: CI
 
 on:
-  workflow_dispatch:
   push:
     branches:
       - main
     tags:
       - "v*"
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   frontend:
-    name: Frontend (lint + build)
+    name: Frontend (check + build)
     runs-on: ubuntu-22.04
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -34,10 +43,51 @@ jobs:
       - name: Build frontend (production)
         run: npm run build
 
+  rust-tests:
+    name: Rust tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            xdg-utils
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          key: rust-tests
+
+      - name: Run unit and golden tests
+        working-directory: src-tauri
+        run: cargo test --lib
+
   build:
     name: Build (${{ matrix.name }})
+    if: github.event_name != 'pull_request'
+    needs:
+      - frontend
+      - rust-tests
     runs-on: ${{ matrix.platform }}
-    needs: frontend
+    timeout-minutes: 45
     strategy:
       # One platform failing must not cancel the other: we want to see both results.
       fail-fast: false
